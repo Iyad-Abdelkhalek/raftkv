@@ -179,9 +179,12 @@ func DecodeOp(b []byte) (Op, error) {
 	return op, nil
 }
 
+// uvarint reads a minimally encoded uvarint. binary.Uvarint also accepts
+// padded encodings such as 0x80 0x00 for 0, which would give one op several
+// valid encodings; those are rejected so every op has exactly one.
 func uvarint(b []byte) (uint64, []byte, bool) {
 	v, n := binary.Uvarint(b)
-	if n <= 0 {
+	if n <= 0 || (n > 1 && b[n-1] == 0) {
 		return 0, b, false
 	}
 	return v, b[n:], true

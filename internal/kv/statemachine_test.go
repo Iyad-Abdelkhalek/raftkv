@@ -19,10 +19,29 @@ func TestOpRoundTrip(t *testing.T) {
 	}
 }
 
+// Padded (non-minimal) varints must be rejected, or one op would have
+// several encodings.
+func TestDecodeOpRejectsPaddedVarints(t *testing.T) {
+	canonical := EncodeOp(Op{Type: OpAppend, ClientID: 0x30, Seq: 0x30})
+	if _, err := DecodeOp(canonical); err != nil {
+		t.Fatalf("canonical encoding rejected: %v", err)
+	}
+	for _, b := range [][]byte{
+		{3, 0x30, 0x30, 0, 0x80, 0},       // value length 0 as 80 00
+		{3, 0xb0, 0x00, 0x30, 0, 0},       // client ID 0x30 as b0 00
+		{3, 0x30, 0x30, 0x80, 0x80, 0, 0}, // key length 0 as 80 80 00
+	} {
+		if op, err := DecodeOp(b); err == nil {
+			t.Errorf("padded encoding %x decoded to %+v", b, op)
+		}
+	}
+}
+
 func FuzzDecodeOp(f *testing.F) {
 	f.Add(EncodeOp(Op{Type: OpPut, Key: "a", Value: "b", ClientID: 1, Seq: 2}))
 	f.Add([]byte{})
 	f.Add([]byte{9, 1, 2})
+	f.Add([]byte{3, 0x30, 0x30, 0, 0x80, 0}) // padded uvarint, found by CI fuzzing
 	f.Fuzz(func(t *testing.T, b []byte) {
 		op, err := DecodeOp(b)
 		if err != nil {

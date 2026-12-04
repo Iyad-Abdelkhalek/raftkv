@@ -18,7 +18,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-
 	pb "github.com/Iyad-Abdelkhalek/raftkv/gen/raftkv/v1"
 	"github.com/Iyad-Abdelkhalek/raftkv/internal/cluster"
 	"github.com/Iyad-Abdelkhalek/raftkv/internal/kv"

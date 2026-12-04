@@ -147,7 +147,11 @@ actually triggers the problem.
 `grpcnet` implements the Raft transport and the client API on gRPC with
 protobuf. Connections are opened lazily and reused. Reconnect backoff is
 capped at 1 s: gRPC's default of up to 120 s kept restarted peers
-unreachable long after they were back up. The client library tries
+unreachable long after they were back up. Peers are dialled through the
+`passthrough` resolver, so a hostname is looked up again on every
+connection attempt. gRPC's default `dns` resolver re-resolves at most
+every 30 s, which after a Kubernetes pod restart (new pod, new IP) left
+the other nodes calling the old address. The client library tries
 replicas in turn, follows the `leader_id` hint in `NotLeader` replies,
 and backs off after a full pass over the cluster.
 

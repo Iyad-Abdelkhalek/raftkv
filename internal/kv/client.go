@@ -27,6 +27,9 @@ type Client struct {
 	leader   uint64
 	// Backoff between full rounds of failed attempts.
 	Backoff time.Duration
+	// AttemptTimeout bounds a single attempt against one replica, so an
+	// unreachable replica cannot stall the client. Default 3s.
+	AttemptTimeout time.Duration
 }
 
 // NewClient creates a client for the replicas with the given IDs.
@@ -36,7 +39,10 @@ func NewClient(ids []uint64, endpoint func(id uint64) Endpoint) *Client {
 	for id == 0 {
 		id = rand.Uint64()
 	}
-	return &Client{ids: ids, endpoint: endpoint, id: id, leader: ids[0], Backoff: 50 * time.Millisecond}
+	return &Client{
+		ids: ids, endpoint: endpoint, id: id, leader: ids[0],
+		Backoff: 50 * time.Millisecond, AttemptTimeout: 3 * time.Second,
+	}
 }
 
 // ID returns the client's unique ID.
@@ -81,18 +87,22 @@ func (c *Client) Do(ctx context.Context, op Op) (Result, error) {
 			return Result{}, err
 		}
 		target := c.leader
+		c.leader = c.next(target)
 		if ep := c.endpoint(target); ep != nil {
-			res, err := ep.Do(ctx, op)
+			actx, cancel := context.WithTimeout(ctx, c.AttemptTimeout)
+			res, err := ep.Do(actx, op)
+			cancel()
 			if err == nil {
+				c.leader = target
 				return res, nil
 			}
 			var nl *NotLeaderError
 			if errors.As(err, &nl) && nl.LeaderID != 0 && nl.LeaderID != target && c.known(nl.LeaderID) {
-				c.leader = nl.LeaderID
-				continue
+				c.leader = nl.LeaderID // follow the hint
 			}
 		}
-		c.leader = c.next(target)
+		// Back off after every len(ids) failed attempts, so stale leader
+		// hints cannot make the client spin.
 		tried++
 		if tried%len(c.ids) == 0 {
 			select {

@@ -46,6 +46,7 @@ type cluster struct {
 	failure   string
 	stops     map[uint64]chan struct{}
 	start     time.Time
+	noPreVote bool // start nodes with Config.DisablePreVote
 }
 
 func newCluster(t *testing.T, n int, reliable, snapshot bool) *cluster {
@@ -95,6 +96,7 @@ func (c *cluster) startNode(id uint64) {
 	gen := c.gen[id]
 	stop := make(chan struct{})
 	c.stops[id] = stop
+	noPreVote := c.noPreVote
 	c.mu.Unlock()
 
 	applyCh := make(chan raft.ApplyMsg)
@@ -106,6 +108,7 @@ func (c *cluster) startNode(id uint64) {
 		ApplyCh:           applyCh,
 		ElectionTimeout:   testElectionTimeout,
 		HeartbeatInterval: testHeartbeat,
+		DisablePreVote:    noPreVote,
 	})
 	if err != nil {
 		c.t.Fatalf("start node %d: %v", id, err)

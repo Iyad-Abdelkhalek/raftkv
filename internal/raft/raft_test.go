@@ -1,6 +1,7 @@
 package raft_test
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -49,6 +50,47 @@ func TestReElection(t *testing.T) {
 	c.checkOneLeader()
 	c.connect(leader2)
 	c.checkOneLeader()
+}
+
+// A node cut off from the cluster keeps timing out. With pre-vote it cannot
+// win a pre-vote while alone, so its term stays put and the leader keeps
+// leading when it rejoins. Without pre-vote, each timeout raises its term and
+// the inflated term forces the healthy leader to step down on rejoin. The
+// second case checks that the test really exercises the problem.
+func TestPreVoteRejoinDoesNotDisrupt(t *testing.T) {
+	for _, preVote := range []bool{true, false} {
+		t.Run(fmt.Sprintf("preVote=%v", preVote), func(t *testing.T) {
+			c := newCluster(t, 3, true, false)
+			if !preVote {
+				c.mu.Lock()
+				c.noPreVote = true
+				c.mu.Unlock()
+				for _, id := range c.ids() {
+					c.startNode(id)
+				}
+			}
+			leader := c.checkOneLeader()
+			term, _ := c.node(leader).State()
+			follower := leader%3 + 1
+
+			c.disconnect(follower)
+			time.Sleep(10 * testElectionTimeout)
+			cutOffTerm, _ := c.node(follower).State()
+			c.connect(follower)
+			time.Sleep(5 * testElectionTimeout)
+
+			newTerm, stillLeader := c.node(leader).State()
+			disrupted := !stillLeader || newTerm != term
+			if preVote && (disrupted || cutOffTerm != term) {
+				t.Fatalf("leader %d term %d -> %d (still leader: %v); cut-off node reached term %d",
+					leader, term, newTerm, stillLeader, cutOffTerm)
+			}
+			if !preVote && !disrupted {
+				t.Fatalf("without pre-vote the rejoining node (term %d) should have deposed the leader", cutOffTerm)
+			}
+			c.checkOneLeader()
+		})
+	}
 }
 
 func TestManyElections(t *testing.T) {

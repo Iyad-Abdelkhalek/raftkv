@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 
 	pb "github.com/Iyad-Abdelkhalek/raftkv/gen/raftkv/v1"
@@ -28,6 +29,13 @@ func DialOptions() []grpc.DialOption {
 	return []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxMessageSize), grpc.MaxCallSendMsgSize(MaxMessageSize)),
+		// gRPC's default reconnect backoff grows to 120s, so a peer that
+		// restarts could stay unreachable long after it is back. Raft
+		// retries every heartbeat anyway; keep reconnects close to that.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: time.Second},
+			MinConnectTimeout: time.Second,
+		}),
 	}
 }
 
@@ -87,7 +95,7 @@ func (t *Transport) RequestVote(ctx context.Context, to uint64, a *raft.RequestV
 		return nil, err
 	}
 	r, err := c.RequestVote(ctx, &pb.RequestVoteRequest{
-		Term: a.Term, CandidateId: a.CandidateID, LastLogIndex: a.LastLogIndex, LastLogTerm: a.LastLogTerm,
+		Term: a.Term, CandidateId: a.CandidateID, LastLogIndex: a.LastLogIndex, LastLogTerm: a.LastLogTerm, PreVote: a.PreVote,
 	})
 	if err != nil {
 		return nil, err
@@ -141,7 +149,7 @@ type RaftService struct {
 
 func (s *RaftService) RequestVote(_ context.Context, r *pb.RequestVoteRequest) (*pb.RequestVoteResponse, error) {
 	rep := s.H.HandleRequestVote(&raft.RequestVoteArgs{
-		Term: r.Term, CandidateID: r.CandidateId, LastLogIndex: r.LastLogIndex, LastLogTerm: r.LastLogTerm,
+		Term: r.Term, CandidateID: r.CandidateId, LastLogIndex: r.LastLogIndex, LastLogTerm: r.LastLogTerm, PreVote: r.PreVote,
 	})
 	return &pb.RequestVoteResponse{Term: rep.Term, VoteGranted: rep.VoteGranted}, nil
 }

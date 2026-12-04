@@ -54,6 +54,11 @@ type RequestVoteArgs struct {
 	CandidateID  uint64
 	LastLogIndex uint64
 	LastLogTerm  uint64
+	// PreVote marks a pre-vote (Raft thesis section 9.6): Term is the term
+	// the candidate would use, and granting it changes no state on the
+	// receiver. A candidate only starts a real election, which increments
+	// its term, once a majority would vote for it.
+	PreVote bool
 }
 
 // RequestVoteReply is the RequestVote RPC response.

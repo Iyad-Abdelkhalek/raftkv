@@ -38,6 +38,10 @@ type Config struct {
 	RPCTimeout time.Duration
 	// MaxEntriesPerRPC caps the entries in one AppendEntries. Default 256.
 	MaxEntriesPerRPC int
+	// DisablePreVote turns off the pre-vote phase. With pre-vote on (the
+	// default), a node that was partitioned away cannot raise the cluster's
+	// term, and so cannot depose a healthy leader, when it rejoins.
+	DisablePreVote bool
 
 	Logger *slog.Logger
 }
@@ -81,10 +85,26 @@ func (c *Config) setDefaults() error {
 // with peers or the service, so a slow peer or service never blocks the rest
 // of the node. Persistence happens under the lock, before any reply that
 // depends on the persisted state is sent, as Figure 2 requires.
+//
+// The one exception is the leader's own new entries (group commit, thesis
+// section 10.2.1). Start appends in memory and returns; a persister goroutine
+// saves the log outside the lock while the replicators send the same entries
+// to followers in parallel. The leader counts itself towards a majority
+// only once its save completes, so a write is never acknowledged before it
+// is durable on a majority. Many Starts arriving during one save share the
+// next one.
 type Node struct {
 	mu  sync.Mutex
 	cfg Config
 	log *slog.Logger
+
+	// persistMu serialises Storage.Save calls. Lock order: mu, then
+	// persistMu. Each encoded state carries a sequence number so an older
+	// encoding never overwrites a newer one.
+	persistMu   sync.Mutex
+	persistSeq  uint64 // last sequence number handed out (guarded by mu)
+	savedSeq    uint64 // sequence number of the stored state (guarded by persistMu)
+	persistKick chan struct{}
 
 	id    uint64
 	peers []uint64 // every member except this node
@@ -105,6 +125,10 @@ type Node struct {
 	commitIndex      uint64
 	lastApplied      uint64
 	electionDeadline time.Time
+	// lastLeaderContact is when this node last accepted an RPC from a
+	// current leader. Pre-votes are refused while it is recent.
+	lastLeaderContact time.Time
+	preVoteRound      uint64 // identifies the current pre-vote, to ignore stale replies
 
 	// Leader state, reinitialised on election.
 	nextIndex  map[uint64]uint64
@@ -145,6 +169,8 @@ func NewNode(cfg Config) (*Node, error) {
 		role:    Follower,
 		kick:    make(map[uint64]chan struct{}),
 		stopCh:  make(chan struct{}),
+
+		persistKick: make(chan struct{}, 1),
 	}
 	for _, p := range cfg.Peers {
 		if p != cfg.ID {
@@ -159,9 +185,10 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	n.resetElectionTimer()
 
-	n.wg.Add(2 + len(n.peers))
+	n.wg.Add(3 + len(n.peers))
 	go n.ticker()
 	go n.applier()
+	go n.persister()
 	for _, p := range n.peers {
 		go n.replicator(p)
 	}
@@ -210,13 +237,69 @@ func (n *Node) persist(snapshot []byte) {
 		// already own it.
 		return
 	}
+	seq, state := n.encodeState()
+	n.persistMu.Lock()
+	defer n.persistMu.Unlock()
+	n.save(seq, state, snapshot)
+}
+
+// encodeState captures the persistent state. Callers hold n.mu.
+func (n *Node) encodeState() (seq uint64, state []byte) {
 	var buf bytes.Buffer
 	ps := persistentState{Term: n.term, VotedFor: n.votedFor, Entries: n.entries}
 	if err := gob.NewEncoder(&buf).Encode(ps); err != nil {
 		panic(fmt.Sprintf("raft: encode state: %v", err))
 	}
-	if err := n.cfg.Storage.Save(buf.Bytes(), snapshot); err != nil {
+	n.persistSeq++
+	return n.persistSeq, buf.Bytes()
+}
+
+// save stores state unless a newer encoding is already stored. Callers hold
+// n.persistMu.
+func (n *Node) save(seq uint64, state, snapshot []byte) {
+	if seq <= n.savedSeq {
+		return
+	}
+	if err := n.cfg.Storage.Save(state, snapshot); err != nil {
 		panic(fmt.Sprintf("raft: node %d cannot persist: %v", n.id, err))
+	}
+	n.savedSeq = seq
+}
+
+// persister saves a leader's newly appended entries off the lock and then
+// counts the leader towards their majority. See the Node comment.
+func (n *Node) persister() {
+	defer n.wg.Done()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case <-n.persistKick:
+		}
+		n.mu.Lock()
+		if n.stopped {
+			n.mu.Unlock()
+			return
+		}
+		term, last := n.term, n.lastIndex()
+		seq, state := n.encodeState()
+		n.mu.Unlock()
+
+		// A snapshot saved after this state was encoded has a higher
+		// sequence number, so this save is skipped rather than pairing old
+		// log bytes with a newer snapshot.
+		n.persistMu.Lock()
+		n.save(seq, state, nil)
+		n.persistMu.Unlock()
+
+		n.mu.Lock()
+		// Everything up to last is now stored (by this save or a newer
+		// one). A leader never truncates its own log within a term.
+		if !n.stopped && n.role == Leader && n.term == term && last > n.matchIndex[n.id] {
+			n.matchIndex[n.id] = last
+			n.maybeCommit()
+		}
+		n.mu.Unlock()
 	}
 }
 
@@ -246,9 +329,12 @@ func (n *Node) Start(command []byte) (index, term uint64, isLeader bool) {
 	}
 	index = n.lastIndex() + 1
 	n.entries = append(n.entries, Entry{Index: index, Term: n.term, Command: bytes.Clone(command)})
-	n.matchIndex[n.id] = index
-	n.persist(nil)
-	n.maybeCommit() // a single-node cluster commits immediately
+	// Persist and replicate in parallel; the persister counts this node
+	// towards the majority once the entry is on disk.
+	select {
+	case n.persistKick <- struct{}{}:
+	default: // a save is already pending and will include this entry
+	}
 	n.kickAll()
 	return index, n.term, true
 }
@@ -395,6 +481,60 @@ func (n *Node) startElection() {
 	}
 }
 
+// startPreVote asks the other nodes whether they would vote for this node in
+// the next term, without changing any persistent state. Only if a majority
+// would does it start a real election. A node cut off from the cluster
+// therefore keeps its term while partitioned, and cannot force a healthy
+// leader to step down when it rejoins. Callers hold n.mu.
+func (n *Node) startPreVote() {
+	n.resetElectionTimer() // retry later if this round fails
+	if len(n.peers) == 0 {
+		n.startElection()
+		return
+	}
+	n.preVoteRound++
+	round, term := n.preVoteRound, n.term
+	args := &RequestVoteArgs{
+		Term:         n.term + 1,
+		CandidateID:  n.id,
+		LastLogIndex: n.lastIndex(),
+		LastLogTerm:  n.lastTerm(),
+		PreVote:      true,
+	}
+	n.log.Debug("starting pre-vote", "term", args.Term)
+	votes := 1
+	for _, p := range n.peers {
+		n.wg.Add(1) // safe: callers hold n.mu and have checked !n.stopped
+		go func(peer uint64) {
+			defer n.wg.Done()
+			ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
+			defer cancel()
+			reply, err := n.cfg.Transport.RequestVote(ctx, peer, args)
+			if err != nil {
+				return
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.stopped {
+				return
+			}
+			if reply.Term > n.term {
+				n.stepDown(reply.Term)
+				return
+			}
+			// Ignore replies once this round is over: a newer round
+			// started, the term moved on, or we found or became a leader.
+			if n.preVoteRound != round || n.term != term || n.role == Leader || !reply.VoteGranted {
+				return
+			}
+			votes++
+			if votes == n.majority() {
+				n.startElection()
+			}
+		}(p)
+	}
+}
+
 func (n *Node) becomeLeader() {
 	n.role = Leader
 	n.leaderID = n.id
@@ -461,7 +601,11 @@ func (n *Node) ticker() {
 		}
 		n.mu.Lock()
 		if !n.stopped && n.role != Leader && time.Now().After(n.electionDeadline) {
-			n.startElection()
+			if n.cfg.DisablePreVote {
+				n.startElection()
+			} else {
+				n.startPreVote()
+			}
 		}
 		n.mu.Unlock()
 	}
@@ -666,6 +810,23 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 		// We can no longer persist, so we must not promise anything.
 		return &RequestVoteReply{Term: n.term}
 	}
+	// Election restriction (section 5.4.1): only vote for a candidate whose
+	// log is at least as up to date as ours.
+	upToDate := args.LastLogTerm > n.lastTerm() ||
+		(args.LastLogTerm == n.lastTerm() && args.LastLogIndex >= n.lastIndex())
+
+	if args.PreVote {
+		// Answer as we would to a real request in args.Term, but change
+		// nothing: no term update, no vote recorded, no timer reset. Refuse
+		// while we lead or still hear from a leader, so a node that merely
+		// lost contact cannot start an election the others don't need.
+		heardLeader := n.role == Leader || time.Since(n.lastLeaderContact) < n.cfg.ElectionTimeout
+		return &RequestVoteReply{
+			Term:        n.term,
+			VoteGranted: args.Term > n.term && upToDate && !heardLeader,
+		}
+	}
+
 	if args.Term > n.term {
 		n.stepDown(args.Term)
 	}
@@ -673,10 +834,6 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	if args.Term < n.term {
 		return reply
 	}
-	// Election restriction (section 5.4.1): only vote for a candidate whose
-	// log is at least as up to date as ours.
-	upToDate := args.LastLogTerm > n.lastTerm() ||
-		(args.LastLogTerm == n.lastTerm() && args.LastLogIndex >= n.lastIndex())
 	if (n.votedFor == None || n.votedFor == args.CandidateID) && upToDate {
 		if n.votedFor != args.CandidateID {
 			n.votedFor = args.CandidateID
@@ -707,6 +864,7 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 		n.stepDown(args.Term)
 	}
 	n.leaderID = args.LeaderID
+	n.lastLeaderContact = time.Now()
 	n.resetElectionTimer()
 
 	prev, prevTerm, entries := args.PrevLogIndex, args.PrevLogTerm, args.Entries
@@ -784,6 +942,7 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshot
 		n.stepDown(args.Term)
 	}
 	n.leaderID = args.LeaderID
+	n.lastLeaderContact = time.Now()
 	n.resetElectionTimer()
 
 	if args.LastIncludedIndex <= n.commitIndex || args.LastIncludedIndex <= n.lastApplied {

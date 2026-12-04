@@ -1,5 +1,7 @@
 # raftkv
 
+[![CI](https://github.com/Iyad-Abdelkhalek/raftkv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Iyad-Abdelkhalek/raftkv/actions/workflows/ci.yml)
+
 A replicated, strongly consistent key-value store built on my own
 implementation of the [Raft consensus algorithm](https://raft.github.io/raft.pdf),
 written in Go.

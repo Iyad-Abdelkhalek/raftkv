@@ -18,7 +18,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"google.golang.org/grpc"
 
 	pb "github.com/Iyad-Abdelkhalek/raftkv/gen/raftkv/v1"
 	"github.com/Iyad-Abdelkhalek/raftkv/internal/cluster"
@@ -104,7 +103,7 @@ func status(ctx context.Context, peers map[uint64]string) error {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tADDRESS\tROLE\tTERM\tLEADER\tCOMMIT\tAPPLIED\tLAST LOG\tSNAPSHOT")
 	for _, id := range cluster.IDs(peers) {
-		conn, err := grpc.NewClient(peers[id], grpcnet.DialOptions()...)
+		conn, err := grpcnet.NewClient(peers[id])
 		if err != nil {
 			return err
 		}

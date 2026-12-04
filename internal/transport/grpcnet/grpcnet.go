@@ -39,6 +39,16 @@ func DialOptions() []grpc.DialOption {
 	}
 }
 
+// NewClient opens a lazily connected client for a host:port address.
+//
+// It uses the passthrough resolver, so the host name is looked up again on
+// every connection attempt. gRPC's default dns resolver caches the result and
+// re-resolves at most every 30s, which would keep peers dialling a dead IP
+// for that long after a Kubernetes pod is rescheduled with a new address.
+func NewClient(addr string) (*grpc.ClientConn, error) {
+	return grpc.NewClient("passthrough:///"+addr, DialOptions()...)
+}
+
 // ServerOptions should be passed to grpc.NewServer.
 func ServerOptions() []grpc.ServerOption {
 	return []grpc.ServerOption{grpc.MaxRecvMsgSize(MaxMessageSize), grpc.MaxSendMsgSize(MaxMessageSize)}
@@ -69,7 +79,7 @@ func (t *Transport) client(id uint64) (pb.RaftClient, error) {
 	if !ok {
 		return nil, fmt.Errorf("grpcnet: unknown peer %d", id)
 	}
-	c, err := grpc.NewClient(addr, DialOptions()...)
+	c, err := NewClient(addr)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +281,7 @@ func Dial(addrs map[uint64]string) (*kv.Client, func() error, error) {
 	var conns []*grpc.ClientConn
 	ids := make([]uint64, 0, len(addrs))
 	for id, addr := range addrs {
-		c, err := grpc.NewClient(addr, DialOptions()...)
+		c, err := NewClient(addr)
 		if err != nil {
 			for _, c := range conns {
 				c.Close()

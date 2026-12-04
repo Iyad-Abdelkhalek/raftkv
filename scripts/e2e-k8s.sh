@@ -26,6 +26,7 @@ id=$(leader)
 [[ -n "$id" ]] || { echo "no leader"; exit 1; }
 victim="$NAME-$((id - 1))"
 echo "== leader is node $id ($victim); deleting the pod"
+old_uid=$(kubectl get pod "$victim" -o jsonpath='{.metadata.uid}')
 kubectl delete pod "$victim" --wait=false
 
 survivor="$NAME-$(( id % REPLICAS ))"
@@ -37,6 +38,14 @@ done
 ctl "$survivor" put after-failover ok >/dev/null
 
 echo "== waiting for $victim to come back and catch up"
+# Until the StatefulSet recreates it, "pod/$victim" may still be the old,
+# terminating pod, so wait for a new UID before waiting for readiness.
+for _ in $(seq 1 60); do
+  uid=$(kubectl get pod "$victim" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+  [[ -n "$uid" && "$uid" != "$old_uid" ]] && break
+  sleep 2
+done
+[[ -n "$uid" && "$uid" != "$old_uid" ]] || { echo "$victim was not recreated"; exit 1; }
 kubectl wait --for=condition=Ready "pod/$victim" --timeout=120s
 sleep 3
 ctl "$victim" status

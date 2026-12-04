@@ -35,6 +35,20 @@ func ParsePeers(s string) (map[uint64]string, error) {
 	return peers, nil
 }
 
+// IDFromHostname derives a node ID from a StatefulSet pod name such as
+// "raftkv-2": the ordinal plus one, since Raft IDs must be non-zero.
+func IDFromHostname(host string) (uint64, error) {
+	i := strings.LastIndexByte(host, '-')
+	if i < 0 {
+		return 0, fmt.Errorf("hostname %q has no -<ordinal> suffix", host)
+	}
+	n, err := strconv.ParseUint(host[i+1:], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("hostname %q has no -<ordinal> suffix", host)
+	}
+	return n + 1, nil
+}
+
 // IDs returns the peer IDs in ascending order.
 func IDs(peers map[uint64]string) []uint64 {
 	ids := make([]uint64, 0, len(peers))

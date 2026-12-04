@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "raftkv.fullname" . }}
+  labels: {{- include "raftkv.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "raftkv.fullname" . }}-headless
+  replicas: {{ .Values.replicas }}
+  # Start all pods together: a lone first pod cannot elect itself.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {{- include "raftkv.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "raftkv.labels" . | nindent 8 }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "{{ .Values.ports.http }}"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {{- include "raftkv.labels" . | nindent 20 }}
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: raftkv
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - -data=/data
+            - -election-timeout={{ .Values.raft.electionTimeout }}
+            - -heartbeat={{ .Values.raft.heartbeat }}
+            - -max-raft-state={{ int .Values.raft.maxRaftState }}
+            - -log-level={{ .Values.logLevel }}
+          env:
+            # The node ID comes from the pod ordinal (raftkv-0 -> 1).
+            - name: RAFTKV_PEERS
+              value: {{ include "raftkv.peers" . | quote }}
+            - name: RAFTKV_LISTEN
+              value: "0.0.0.0:{{ .Values.ports.grpc }}"
+            - name: RAFTKV_HTTP
+              value: ":{{ .Values.ports.http }}"
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.ports.grpc }}
+            - name: http
+              containerPort: {{ .Values.ports.http }}
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+---
+# Keep a majority up during voluntary disruptions such as node drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "raftkv.fullname" . }}
+  labels: {{- include "raftkv.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ div (sub (int .Values.replicas) 1) 2 }}
+  selector:
+    matchLabels: {{- include "raftkv.labels" . | nindent 6 }}

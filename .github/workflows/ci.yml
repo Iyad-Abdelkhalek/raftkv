@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - name: go vet
+        run: go vet ./...
+      - name: staticcheck
+        uses: dominikh/staticcheck-action@v1
+        with:
+          install-go: false
+      - name: Unit and simulation tests (race detector)
+        run: go test -race -count=1 -timeout 20m ./...
+      - name: Fuzz the op decoder
+        run: go test -run '^$' -fuzz FuzzDecodeOp -fuzztime 30s ./internal/kv/
+
+  e2e:
+    name: Kubernetes end-to-end (kind)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t raftkv:ci .
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: raftkv
+      - name: Load image and install chart
+        run: |
+          kind load docker-image raftkv:ci --name raftkv
+          helm install kv deploy/helm/raftkv --set image.tag=ci --set image.pullPolicy=Never --wait --timeout 3m
+          kubectl get pods -o wide
+      - name: Smoke test, kill the leader, test again
+        run: scripts/e2e-k8s.sh kv-raftkv
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get pods -o wide
+          kubectl describe pods
+          for p in $(kubectl get pods -o name); do echo "== $p"; kubectl logs "$p" --tail=100; done

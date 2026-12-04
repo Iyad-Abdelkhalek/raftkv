@@ -1,0 +1,6 @@
+apiVersion: v2
+name: raftkv
+description: A replicated, linearizable key-value store built on Raft
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

@@ -61,6 +61,14 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("bad -peers: %w", err)
 	}
+	if *id == 0 {
+		// In a Kubernetes StatefulSet, pod raftkv-0 is node 1, raftkv-1 is
+		// node 2, and so on.
+		host, _ := os.Hostname()
+		if *id, err = cluster.IDFromHostname(host); err != nil {
+			return fmt.Errorf("no -id given and %w", err)
+		}
+	}
 	if _, ok := peers[*id]; !ok {
 		return fmt.Errorf("-id %d is not in -peers", *id)
 	}

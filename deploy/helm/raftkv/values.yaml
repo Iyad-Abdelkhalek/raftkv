@@ -1,0 +1,33 @@
+# Number of Raft nodes. Use an odd number (3 or 5); a cluster of N nodes
+# tolerates (N-1)/2 failures. Changing this on a running cluster is not
+# supported (no membership changes yet).
+replicas: 3
+
+image:
+  repository: raftkv
+  tag: latest
+  pullPolicy: IfNotPresent
+
+ports:
+  grpc: 7000
+  http: 9000
+
+raft:
+  electionTimeout: 300ms
+  heartbeat: 50ms
+  maxRaftState: 4194304 # bytes of Raft state before a snapshot
+logLevel: info
+
+persistence:
+  size: 1Gi
+  storageClassName: "" # empty = cluster default
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+serviceMonitor:
+  enabled: false # set true if the Prometheus Operator is installed

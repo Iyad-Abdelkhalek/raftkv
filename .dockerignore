@@ -1,0 +1,6 @@
+bin/
+.cluster/
+data/
+.git/
+*.test
+*.out

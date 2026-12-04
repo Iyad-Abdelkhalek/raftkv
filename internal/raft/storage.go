@@ -99,8 +99,15 @@ var ErrCorrupt = errors.New("raft: storage file is corrupt")
 
 // OpenFileStorage opens (or creates) file storage in dir.
 func OpenFileStorage(dir string) (*FileStorage, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllDurable(dir); err != nil {
 		return nil, err
+	}
+	// Remove temp files left by a crash during Save. Only one FileStorage
+	// may own the directory, so none of them are in use.
+	if stale, err := filepath.Glob(filepath.Join(dir, fileName+".tmp-*")); err == nil {
+		for _, p := range stale {
+			_ = os.Remove(p)
+		}
 	}
 	s := &FileStorage{dir: dir}
 	data, err := os.ReadFile(filepath.Join(dir, fileName))
@@ -178,6 +185,42 @@ func (s *FileStorage) StateSize() int {
 	return len(s.state)
 }
 
+// mkdirAllDurable creates dir and any missing parents, then fsyncs the
+// parent of each directory it created so the new entries survive a crash.
+func mkdirAllDurable(dir string) error {
+	dir = filepath.Clean(dir)
+	var created []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		created = append(created, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, d := range created {
+		if err := syncDir(filepath.Dir(d)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
 func writeFileAtomic(dir, name string, data []byte) error {
 	tmp, err := os.CreateTemp(dir, name+".tmp-*")
 	if err != nil {
@@ -200,10 +243,5 @@ func writeFileAtomic(dir, name string, data []byte) error {
 	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return syncDir(dir)
 }

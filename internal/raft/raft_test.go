@@ -353,24 +353,28 @@ func TestPersistCrashLoop(t *testing.T) {
 }
 
 // TestFigure8Unreliable reproduces the scenario of Figure 8 in the paper on
-// an unreliable, reordering network with frequent leader crashes: a leader
+// an unreliable network that also delivers stale requests late: leaders
+// keep getting cut off right after accepting an entry, and a new leader
 // must never commit an entry from an earlier term by counting replicas.
 func TestFigure8Unreliable(t *testing.T) {
 	c := newCluster(t, 5, false, false)
-	c.net.SetLongDelays(true)
 	c.one(rand.N(10000), 1, true)
 
-	alive := 5
 	for iter := range 400 {
 		if iter == 200 {
 			c.net.SetLongDelays(true)
 		}
-		for _, node := range c.liveNodes() {
+		for _, id := range c.ids() {
+			c.mu.Lock()
+			up, node := c.connected[id], c.nodes[id]
+			c.mu.Unlock()
+			if !up || node == nil {
+				continue
+			}
 			if _, isLeader := node.State(); isLeader {
 				node.Start(encode(rand.N(10000)))
 				if rand.N(1000) < 500 {
-					c.disconnect(node.Status().ID)
-					alive--
+					c.disconnect(id)
 				}
 			}
 		}
@@ -379,15 +383,8 @@ func TestFigure8Unreliable(t *testing.T) {
 		} else {
 			time.Sleep(time.Duration(rand.N(13)) * time.Millisecond)
 		}
-		if alive < 3 {
-			id := uint64(rand.N(5) + 1)
-			c.mu.Lock()
-			up := c.connected[id]
-			c.mu.Unlock()
-			if !up {
-				c.connect(id)
-				alive++
-			}
+		if c.connectedCount() < 3 {
+			c.connect(uint64(rand.N(5) + 1))
 		}
 	}
 	for _, id := range c.ids() {
@@ -395,6 +392,49 @@ func TestFigure8Unreliable(t *testing.T) {
 	}
 	c.net.SetReliable(true)
 	c.net.SetLongDelays(false)
+	c.one(rand.N(10000), 5, true)
+}
+
+// TestFigure8Crash is Figure 8 with real crashes: leaders are killed right
+// after accepting an entry and restarted from their persisted state, so
+// persistence must be correct for the cluster to stay consistent.
+func TestFigure8Crash(t *testing.T) {
+	c := newCluster(t, 5, true, false)
+	c.one(rand.N(10000), 1, true)
+
+	up := 5
+	for range 300 {
+		leader := uint64(0)
+		for _, id := range c.ids() {
+			if node := c.node(id); node != nil {
+				if _, isLeader := node.State(); isLeader {
+					node.Start(encode(rand.N(10000)))
+					leader = id
+				}
+			}
+		}
+		if rand.N(1000) < 100 {
+			time.Sleep(time.Duration(rand.N(testElectionTimeout.Milliseconds()/2)) * time.Millisecond)
+		} else {
+			time.Sleep(time.Duration(rand.N(13)) * time.Millisecond)
+		}
+		if leader != 0 {
+			c.crash(leader)
+			up--
+		}
+		if up < 3 {
+			id := uint64(rand.N(5) + 1)
+			if c.node(id) == nil {
+				c.startNode(id)
+				up++
+			}
+		}
+	}
+	for _, id := range c.ids() {
+		if c.node(id) == nil {
+			c.startNode(id)
+		}
+	}
 	c.one(rand.N(10000), 5, true)
 }
 

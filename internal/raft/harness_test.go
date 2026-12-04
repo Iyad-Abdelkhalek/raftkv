@@ -23,6 +23,7 @@ const (
 	testHeartbeat       = 30 * time.Millisecond
 	electionWait        = 2 * time.Second
 	snapshotEvery       = 10 // services snapshot every N applied entries in snapshot tests
+	noop                = -1 // recorded value for a leader no-op entry
 )
 
 // cluster runs n Raft nodes over a memnet network and checks, on every
@@ -38,8 +39,10 @@ type cluster struct {
 	nodes     map[uint64]*raft.Node
 	storage   map[uint64]*raft.MemoryStorage
 	connected map[uint64]bool
-	applied   map[uint64]map[uint64]int // node -> index -> command value
-	lastApply map[uint64]uint64         // node -> last index applied
+	applied   map[uint64]map[uint64]int // node -> index -> command value (this incarnation)
+	lastApply map[uint64]uint64         // node -> last index applied (this incarnation)
+	committed map[uint64]int            // index -> value, across all nodes and restarts
+	gen       map[uint64]int            // node -> incarnation number
 	failure   string
 	stops     map[uint64]chan struct{}
 	start     time.Time
@@ -57,6 +60,8 @@ func newCluster(t *testing.T, n int, reliable, snapshot bool) *cluster {
 		connected: map[uint64]bool{},
 		applied:   map[uint64]map[uint64]int{},
 		lastApply: map[uint64]uint64{},
+		committed: map[uint64]int{},
+		gen:       map[uint64]int{},
 		stops:     map[uint64]chan struct{}{},
 		start:     time.Now(),
 	}
@@ -86,6 +91,8 @@ func (c *cluster) startNode(id uint64) {
 	c.storage[id] = st
 	c.applied[id] = map[uint64]int{}
 	c.lastApply[id] = 0
+	c.gen[id]++
+	gen := c.gen[id]
 	stop := make(chan struct{})
 	c.stops[id] = stop
 	c.mu.Unlock()
@@ -103,7 +110,7 @@ func (c *cluster) startNode(id uint64) {
 	if err != nil {
 		c.t.Fatalf("start node %d: %v", id, err)
 	}
-	go c.applyLoop(id, node, applyCh, stop)
+	go c.applyLoop(id, gen, node, applyCh, stop)
 
 	c.mu.Lock()
 	c.nodes[id] = node
@@ -119,7 +126,7 @@ func (c *cluster) startNode(id uint64) {
 	}
 }
 
-// crash stops node id, keeping only what it had persisted.
+// crash stops node id, keeping exactly what it had persisted.
 func (c *cluster) crash(id uint64) {
 	c.mu.Lock()
 	node := c.nodes[id]
@@ -128,17 +135,19 @@ func (c *cluster) crash(id uint64) {
 		close(s)
 		delete(c.stops, id)
 	}
-	if st, ok := c.storage[id]; ok {
-		c.storage[id] = st.Clone() // the dead node can no longer write to it
-	}
 	c.mu.Unlock()
 	c.net.Unregister(id)
 	if node != nil {
-		node.Stop()
+		node.Stop() // after this the node writes nothing more
 	}
+	c.mu.Lock()
+	if st, ok := c.storage[id]; ok {
+		c.storage[id] = st.Clone()
+	}
+	c.mu.Unlock()
 }
 
-func (c *cluster) applyLoop(id uint64, node *raft.Node, ch <-chan raft.ApplyMsg, stop <-chan struct{}) {
+func (c *cluster) applyLoop(id uint64, gen int, node *raft.Node, ch <-chan raft.ApplyMsg, stop <-chan struct{}) {
 	for {
 		var m raft.ApplyMsg
 		select {
@@ -148,30 +157,29 @@ func (c *cluster) applyLoop(id uint64, node *raft.Node, ch <-chan raft.ApplyMsg,
 		}
 		switch {
 		case m.SnapshotValid:
-			c.loadSnapshot(id, m)
+			c.loadSnapshot(id, gen, m)
 		case m.CommandValid:
-			c.applyCommand(id, node, m)
+			c.applyCommand(id, gen, node, m)
 		}
 	}
 }
 
-func (c *cluster) applyCommand(id uint64, node *raft.Node, m raft.ApplyMsg) {
+func (c *cluster) applyCommand(id uint64, gen int, node *raft.Node, m raft.ApplyMsg) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen[id] != gen {
+		return // a message for a crashed incarnation
+	}
 	if m.CommandIndex != c.lastApply[id]+1 {
 		c.fail("node %d applied index %d out of order (last %d)", id, m.CommandIndex, c.lastApply[id])
 		return
 	}
 	c.lastApply[id] = m.CommandIndex
-	if len(m.Command) == 0 {
-		return // leader no-op
+	v := noop
+	if len(m.Command) > 0 {
+		v = decode(m.Command)
 	}
-	v := decode(m.Command)
-	for other, log := range c.applied {
-		if prev, ok := log[m.CommandIndex]; ok && prev != v {
-			c.fail("index %d: node %d applied %d but node %d applied %d", m.CommandIndex, id, v, other, prev)
-		}
-	}
+	c.record(id, m.CommandIndex, v)
 	c.applied[id][m.CommandIndex] = v
 
 	if c.snapshot && m.CommandIndex%snapshotEvery == 0 {
@@ -187,9 +195,26 @@ func (c *cluster) applyCommand(id uint64, node *raft.Node, m raft.ApplyMsg) {
 	}
 }
 
-func (c *cluster) loadSnapshot(id uint64, m raft.ApplyMsg) {
+// record checks that value v at index agrees with everything ever applied
+// at that index, on any node, in any incarnation. Callers hold c.mu.
+func (c *cluster) record(id, index uint64, v int) {
+	if prev, ok := c.committed[index]; ok && prev != v {
+		c.fail("index %d: node %d applied %d but %d was applied there before", index, id, v, prev)
+		return
+	}
+	c.committed[index] = v
+}
+
+func (c *cluster) loadSnapshot(id uint64, gen int, m raft.ApplyMsg) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen[id] != gen {
+		return
+	}
+	if c.lastApply[id] != 0 && m.SnapshotIndex <= c.lastApply[id] {
+		c.fail("node %d: snapshot at %d delivered after applying %d", id, m.SnapshotIndex, c.lastApply[id])
+		return
+	}
 	applied := map[uint64]int{}
 	if len(m.Snapshot) > 0 {
 		if err := gob.NewDecoder(bytes.NewReader(m.Snapshot)).Decode(&applied); err != nil {
@@ -198,11 +223,10 @@ func (c *cluster) loadSnapshot(id uint64, m raft.ApplyMsg) {
 		}
 	}
 	for idx, v := range applied {
-		for other, log := range c.applied {
-			if prev, ok := log[idx]; ok && prev != v {
-				c.fail("snapshot index %d: node %d has %d, node %d has %d", idx, id, v, other, prev)
-			}
+		if idx > m.SnapshotIndex {
+			c.fail("node %d: snapshot at %d contains index %d", id, m.SnapshotIndex, idx)
 		}
+		c.record(id, idx, v)
 	}
 	c.applied[id] = applied
 	c.lastApply[id] = m.SnapshotIndex
@@ -228,6 +252,12 @@ func (c *cluster) cleanup() {
 	for _, id := range c.ids() {
 		c.crash(id)
 	}
+	c.mu.Lock()
+	f := c.failure
+	c.mu.Unlock()
+	if f != "" {
+		c.t.Error(f) // a violation found after the test's last check
+	}
 	c.t.Logf("%d nodes, %v, %d RPCs, %d bytes", c.n, time.Since(c.start).Round(time.Millisecond), c.net.RPCCount(), c.net.Bytes())
 }
 
@@ -243,6 +273,18 @@ func (c *cluster) disconnect(id uint64) {
 	c.connected[id] = false
 	c.mu.Unlock()
 	c.net.Disconnect(id)
+}
+
+func (c *cluster) connectedCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, up := range c.connected {
+		if up {
+			n++
+		}
+	}
+	return n
 }
 
 func (c *cluster) node(id uint64) *raft.Node {
@@ -327,7 +369,7 @@ func (c *cluster) nCommitted(index uint64) (int, int) {
 	c.checkFailure()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	count, cmd := 0, -1
+	count, cmd := 0, noop-1
 	for _, log := range c.applied {
 		if v, ok := log[index]; ok {
 			if count > 0 && v != cmd {

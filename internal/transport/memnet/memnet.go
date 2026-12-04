@@ -165,6 +165,23 @@ func call[A, R any](ctx context.Context, n *Network, from, to uint64, args *A, h
 		return nil, ErrUnreachable
 	}
 
+	if longDelay && rand.N(1000) < 50 {
+		// Deliver this request very late, after the caller has given up and
+		// newer requests have overtaken it. The receiver must cope with
+		// stale, reordered messages.
+		go func() {
+			time.Sleep(time.Duration(200+rand.N(2000)) * time.Millisecond)
+			n.mu.Lock()
+			still := n.handlers[to] == h && n.canTalk(from, to)
+			n.mu.Unlock()
+			if still {
+				handle(h, req)
+			}
+		}()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
 	// Run the handler even if the caller gives up, as a real server would.
 	type result struct {
 		r   *R
@@ -188,9 +205,9 @@ func call[A, R any](ctx context.Context, n *Network, from, to uint64, args *A, h
 	}
 
 	// The reply can be lost too, including when the receiver was
-	// disconnected while handling the request.
+	// disconnected or crashed while handling the request.
 	n.mu.Lock()
-	ok = n.canTalk(from, to)
+	ok = n.canTalk(from, to) && n.handlers[to] == h
 	n.mu.Unlock()
 	if !ok || (!reliable && rand.N(1000) < 100) {
 		return nil, ErrUnreachable

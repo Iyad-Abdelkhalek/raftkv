@@ -118,6 +118,8 @@ type Node struct {
 	kick      map[uint64]chan struct{} // per-peer "replicate now" signals
 	stopCh    chan struct{}
 	stopped   bool
+	ctx       context.Context // cancelled by Stop, aborting in-flight RPCs
+	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 }
 
@@ -151,6 +153,7 @@ func NewNode(cfg Config) (*Node, error) {
 		}
 	}
 	n.applyCond = sync.NewCond(&n.mu)
+	n.ctx, n.cancel = context.WithCancel(context.Background())
 	if err := n.restore(); err != nil {
 		return nil, err
 	}
@@ -294,7 +297,7 @@ func (n *Node) Snapshot(index uint64, snapshot []byte) {
 	kept = append(kept, Entry{Index: index, Term: n.termAt(index)}) // new sentinel
 	kept = append(kept, n.entries[cut+1:]...)
 	n.entries = kept
-	n.snapshot = bytes.Clone(snapshot)
+	n.snapshot = append([]byte{}, snapshot...) // non-nil: persist replaces the stored snapshot
 	n.persist(n.snapshot)
 	n.log.Debug("snapshot taken", "index", index)
 }
@@ -308,6 +311,7 @@ func (n *Node) Stop() {
 	}
 	n.stopped = true
 	close(n.stopCh)
+	n.cancel()
 	n.applyCond.Broadcast()
 	n.mu.Unlock()
 	n.wg.Wait()
@@ -331,6 +335,11 @@ func (n *Node) stepDown(term uint64) {
 	}
 	if n.role != Follower {
 		n.log.Debug("stepping down", "term", n.term, "from", n.role)
+	}
+	if n.role == Leader {
+		// A leader never reset its timer while leading; without this it
+		// would time out immediately and disrupt the new leader.
+		n.resetElectionTimer()
 	}
 	n.role = Follower
 }
@@ -356,8 +365,10 @@ func (n *Node) startElection() {
 	}
 	votes := 1
 	for _, p := range n.peers {
+		n.wg.Add(1) // safe: callers hold n.mu and have checked !n.stopped
 		go func(peer uint64) {
-			ctx, cancel := context.WithTimeout(context.Background(), n.cfg.RPCTimeout)
+			defer n.wg.Done()
+			ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 			defer cancel()
 			reply, err := n.cfg.Transport.RequestVote(ctx, peer, args)
 			if err != nil {
@@ -365,6 +376,9 @@ func (n *Node) startElection() {
 			}
 			n.mu.Lock()
 			defer n.mu.Unlock()
+			if n.stopped {
+				return
+			}
 			if reply.Term > n.term {
 				n.stepDown(reply.Term)
 				return
@@ -446,7 +460,7 @@ func (n *Node) ticker() {
 		case <-t.C:
 		}
 		n.mu.Lock()
-		if n.role != Leader && time.Now().After(n.electionDeadline) {
+		if !n.stopped && n.role != Leader && time.Now().After(n.electionDeadline) {
 			n.startElection()
 		}
 		n.mu.Unlock()
@@ -512,7 +526,7 @@ func (n *Node) replicateOnce(peer uint64) bool {
 	}
 	n.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), n.cfg.RPCTimeout)
+	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.RPCTimeout)
 	reply, err := n.cfg.Transport.AppendEntries(ctx, peer, args)
 	cancel()
 	if err != nil {
@@ -521,6 +535,9 @@ func (n *Node) replicateOnce(peer uint64) bool {
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.stopped {
+		return false
+	}
 	if reply.Term > n.term {
 		n.stepDown(reply.Term)
 		return false
@@ -538,6 +555,12 @@ func (n *Node) replicateOnce(peer uint64) bool {
 		return n.nextIndex[peer] <= n.lastIndex()
 	}
 
+	if reply.ConflictIndex == 0 {
+		// A refusal with no conflict information (e.g. from a node that
+		// is shutting down). Wait for the next heartbeat instead of
+		// retrying in a tight loop.
+		return false
+	}
 	// Log mismatch: back up using the follower's conflict hint.
 	newNext := reply.ConflictIndex
 	if reply.ConflictTerm != 0 {
@@ -563,7 +586,7 @@ func (n *Node) replicateOnce(peer uint64) bool {
 }
 
 func (n *Node) sendSnapshot(peer uint64, args *InstallSnapshotArgs) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*n.cfg.RPCTimeout)
+	ctx, cancel := context.WithTimeout(n.ctx, 4*n.cfg.RPCTimeout)
 	reply, err := n.cfg.Transport.InstallSnapshot(ctx, peer, args)
 	cancel()
 	if err != nil {
@@ -571,6 +594,9 @@ func (n *Node) sendSnapshot(peer uint64, args *InstallSnapshotArgs) bool {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.stopped {
+		return false
+	}
 	if reply.Term > n.term {
 		n.stepDown(reply.Term)
 		return false
@@ -636,6 +662,10 @@ func (n *Node) applier() {
 func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.stopped {
+		// We can no longer persist, so we must not promise anything.
+		return &RequestVoteReply{Term: n.term}
+	}
 	if args.Term > n.term {
 		n.stepDown(args.Term)
 	}
@@ -662,6 +692,9 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.stopped {
+		return &AppendEntriesReply{Term: n.term}
+	}
 	if args.Term > n.term {
 		n.stepDown(args.Term)
 	}
@@ -723,9 +756,10 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 		n.persist(nil)
 	}
 
-	if args.LeaderCommit > n.commitIndex {
-		lastNew := prev + uint64(len(entries))
-		n.commitIndex = min(args.LeaderCommit, lastNew)
+	// commitIndex only moves forward: a delayed AppendEntries carrying
+	// fewer entries must not lower it.
+	if c := min(args.LeaderCommit, prev+uint64(len(entries))); c > n.commitIndex {
+		n.commitIndex = c
 		n.applyCond.Broadcast()
 	}
 	reply.Success = true
@@ -736,6 +770,9 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.stopped {
+		return &InstallSnapshotReply{Term: n.term}
+	}
 	if args.Term > n.term {
 		n.stepDown(args.Term)
 	}
@@ -749,7 +786,7 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshot
 	n.leaderID = args.LeaderID
 	n.resetElectionTimer()
 
-	if args.LastIncludedIndex <= n.commitIndex {
+	if args.LastIncludedIndex <= n.commitIndex || args.LastIncludedIndex <= n.lastApplied {
 		return reply // we already have everything this snapshot covers
 	}
 
@@ -761,7 +798,7 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshot
 	entries := make([]Entry, 0, 1+len(suffix))
 	entries = append(entries, Entry{Index: args.LastIncludedIndex, Term: args.LastIncludedTerm})
 	n.entries = append(entries, suffix...)
-	n.snapshot = bytes.Clone(args.Data)
+	n.snapshot = append([]byte{}, args.Data...) // non-nil, even for an empty snapshot
 	n.persist(n.snapshot)
 
 	n.commitIndex = args.LastIncludedIndex
